@@ -3,8 +3,11 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser
 from django.db import transaction
+from django.db.models import Count, Sum, Avg, Q, Case, When, IntegerField, DecimalField
+from django.db.models.functions import TruncMonth, TruncYear
 import boto3
 from django.conf import settings
+from decimal import Decimal
 from .models import Kecamatan, JenisBantuan, PenerimaBantuan, Photo
 from .serializers import (
     KecamatanSerializer, JenisBantuanSerializer,
@@ -74,36 +77,176 @@ class PenerimaBantuanViewSet(viewsets.ModelViewSet):
     
     @action(detail=False, methods=['get'])
     def statistics(self, request):
-        """Get statistics of penerima bantuan"""
-        from django.db.models import Count, Sum, Avg
+        """Get comprehensive statistics of penerima bantuan"""
+        queryset = self.get_queryset()
         
-        total_penerima = self.get_queryset().count()
-        total_anggota_keluarga = self.get_queryset().aggregate(
+        # Basic counts
+        total_penerima = queryset.count()
+        total_anggota_keluarga = queryset.aggregate(
             total=Sum('jumlah_anggota_keluarga')
         )['total'] or 0
         
-        avg_pendapatan = self.get_queryset().aggregate(
+        # Income statistics
+        avg_pendapatan = queryset.aggregate(
             avg=Avg('pendapatan_per_bulan')
-        )['avg'] or 0
+        )['avg'] or Decimal('0')
         
-        by_kecamatan = self.get_queryset().values(
+        total_pendapatan = queryset.aggregate(
+            total=Sum('pendapatan_per_bulan')
+        )['total'] or Decimal('0')
+        
+        # Economic status classification
+        sangat_miskin = queryset.filter(pendapatan_per_bulan__lt=1000000).count()
+        miskin = queryset.filter(
+            pendapatan_per_bulan__gte=1000000,
+            pendapatan_per_bulan__lt=2000000
+        ).count()
+        rentan_miskin = queryset.filter(pendapatan_per_bulan__gte=2000000).count()
+        
+        # Location data
+        total_with_location = queryset.filter(
+            latitude__isnull=False,
+            longitude__isnull=False
+        ).count()
+        
+        unique_kecamatan = queryset.values('kecamatan').distinct().count()
+        unique_desa = queryset.values('nama_desa').distinct().count()
+        
+        # Distribution by kecamatan
+        by_kecamatan = queryset.values(
             'kecamatan__nama'
         ).annotate(
-            total=Count('id')
-        ).order_by('-total')
+            total=Count('id'),
+            sangat_miskin=Count('id', filter=Q(pendapatan_per_bulan__lt=1000000)),
+            miskin=Count('id', filter=Q(
+                pendapatan_per_bulan__gte=1000000,
+                pendapatan_per_bulan__lt=2000000
+            )),
+            rentan_miskin=Count('id', filter=Q(pendapatan_per_bulan__gte=2000000))
+        ).order_by('-total')[:10]  # Top 10 kecamatan
         
-        by_jenis_bantuan = self.get_queryset().values(
+        # Distribution by jenis bantuan
+        by_jenis_bantuan = queryset.values(
             'jenis_bantuan__nama'
         ).annotate(
-            total=Count('id')
+            total=Count('id'),
+            percentage=Count('id') * 100.0 / total_penerima if total_penerima > 0 else 0
         ).order_by('-total')
         
+        # Monthly trend (last 12 months)
+        from datetime import datetime, timedelta
+        from django.utils import timezone
+        
+        twelve_months_ago = timezone.now() - timedelta(days=365)
+        monthly_trend = queryset.filter(
+            created_at__gte=twelve_months_ago
+        ).annotate(
+            month=TruncMonth('created_at')
+        ).values('month').annotate(
+            total=Count('id'),
+            sangat_miskin=Count('id', filter=Q(pendapatan_per_bulan__lt=1000000)),
+            miskin=Count('id', filter=Q(
+                pendapatan_per_bulan__gte=1000000,
+                pendapatan_per_bulan__lt=2000000
+            )),
+            rentan_miskin=Count('id', filter=Q(pendapatan_per_bulan__gte=2000000))
+        ).order_by('month')
+        
+        # Yearly trend
+        yearly_trend = queryset.annotate(
+            year=TruncYear('created_at')
+        ).values('year').annotate(
+            total=Count('id'),
+            total_anggota=Sum('jumlah_anggota_keluarga'),
+            rata_rata_pendapatan=Avg('pendapatan_per_bulan')
+        ).order_by('year')
+        
+        # Top 5 desa with most recipients
+        top_desa = queryset.values('nama_desa', 'kecamatan__nama').annotate(
+            total=Count('id')
+        ).order_by('-total')[:5]
+        
         return Response({
+            # Overview
             'total_penerima': total_penerima,
-            'total_anggota_keluarga': total_anggota_keluarga,
+            'total_anggota_keluarga': int(total_anggota_keluarga),
             'rata_rata_pendapatan': float(avg_pendapatan),
-            'per_kecamatan': list(by_kecamatan),
-            'per_jenis_bantuan': list(by_jenis_bantuan),
+            'total_pendapatan': float(total_pendapatan),
+            
+            # Economic status
+            'status_ekonomi': {
+                'sangat_miskin': {
+                    'total': sangat_miskin,
+                    'percentage': round(sangat_miskin / total_penerima * 100, 2) if total_penerima > 0 else 0
+                },
+                'miskin': {
+                    'total': miskin,
+                    'percentage': round(miskin / total_penerima * 100, 2) if total_penerima > 0 else 0
+                },
+                'rentan_miskin': {
+                    'total': rentan_miskin,
+                    'percentage': round(rentan_miskin / total_penerima * 100, 2) if total_penerima > 0 else 0
+                }
+            },
+            
+            # Location
+            'lokasi': {
+                'total_dengan_koordinat': total_with_location,
+                'total_kecamatan': unique_kecamatan,
+                'total_desa': unique_desa
+            },
+            
+            # Distributions
+            'distribusi_kecamatan': [
+                {
+                    'nama': item['kecamatan__nama'],
+                    'total': item['total'],
+                    'sangat_miskin': item['sangat_miskin'],
+                    'miskin': item['miskin'],
+                    'rentan_miskin': item['rentan_miskin']
+                }
+                for item in by_kecamatan
+            ],
+            
+            'distribusi_jenis_bantuan': [
+                {
+                    'nama': item['jenis_bantuan__nama'],
+                    'total': item['total'],
+                    'percentage': round(item['percentage'], 2)
+                }
+                for item in by_jenis_bantuan
+            ],
+            
+            'distribusi_desa_teratas': [
+                {
+                    'nama_desa': item['nama_desa'],
+                    'kecamatan': item['kecamatan__nama'],
+                    'total': item['total']
+                }
+                for item in top_desa
+            ],
+            
+            # Trends
+            'trend_bulanan': [
+                {
+                    'bulan': item['month'].strftime('%Y-%m') if item['month'] else None,
+                    'total': item['total'],
+                    'sangat_miskin': item['sangat_miskin'],
+                    'miskin': item['miskin'],
+                    'rentan_miskin': item['rentan_miskin']
+                }
+                for item in monthly_trend
+            ],
+            
+            'trend_tahunan': [
+                {
+                    'tahun': item['year'].year if item['year'] else None,
+                    'total': item['total'],
+                    'total_anggota': item['total_anggota'],
+                    'rata_rata_pendapatan': float(item['rata_rata_pendapatan']) if item['rata_rata_pendapatan'] else 0
+                }
+                for item in yearly_trend
+            ]
         })
 
 
